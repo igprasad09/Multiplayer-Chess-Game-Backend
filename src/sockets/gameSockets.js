@@ -1,14 +1,18 @@
 const { Chess } = require("chess.js");
 const crypto = require("crypto");
 
-const games = new Map();       // gameId -> { chess, white, black }
-const userGame = new Map();    // userId -> gameId
-const onlineUsers = new Map(); // userId -> socket.id
+// ================= DATA (stored in memory) =================
+const games = new Map();          // gameId -> { chess, white, black }
+const userGame = new Map();       // userId -> gameId
+const onlineUsers = new Map();    // userId -> socketId
+const challenges = new Map();     // challengeId -> { from, to }
+const allPlayingPlayers = new Set(); // userIds who are playing
 
-let pendingPlayer = null;
+let waitingSocket = null; // socket waiting for a random opponent
 
-const allPlayingPlayers = new Set(); // the socket waiting for an opponent
+// ================= HELPER FUNCTIONS =================
 
+// make the game data that we send to the frontend
 function buildState(chess) {
   const isCheckmate = chess.isCheckmate();
   return {
@@ -29,6 +33,48 @@ function broadcastPlaying(io) {
   io.emit("playingPlayerList", [...allPlayingPlayers]);
 }
 
+// create a new game and save it. white and black are { userId, username }
+function createGame(white, black) {
+  const gameId = crypto.randomUUID();
+
+  games.set(gameId, { chess: new Chess(), white, black });
+  userGame.set(white.userId, gameId);
+  userGame.set(black.userId, gameId);
+  allPlayingPlayers.add(white.userId);
+  allPlayingPlayers.add(black.userId);
+
+  return gameId;
+}
+
+// delete the game and free both players
+function removeGame(gameId) {
+  const game = games.get(gameId);
+  if (!game) return;
+
+  userGame.delete(game.white.userId);
+  userGame.delete(game.black.userId);
+  allPlayingPlayers.delete(game.white.userId);
+  allPlayingPlayers.delete(game.black.userId);
+  games.delete(gameId);
+}
+
+// put the socket in the game room and send the game info to it
+function sendGameToSocket(socket, gameId) {
+  const game = games.get(gameId);
+  const isWhite = game.white.userId === socket.data.userId;
+  const opponent = isWhite ? game.black : game.white;
+
+  socket.join(gameId);
+  socket.emit("matched", {
+    gameId,
+    color: isWhite ? "white" : "black",
+    opponentUsername: opponent.username,
+    opponentUserId: opponent.userId,
+  });
+  socket.emit("gameState", buildState(game.chess));
+}
+
+// ================= SOCKET EVENTS =================
 module.exports = (io) => {
   io.on("connection", (socket) => {
     const { userId, username } = socket.data;
@@ -36,111 +82,147 @@ module.exports = (io) => {
 
     onlineUsers.set(userId, socket.id);
     broadcastOnlineUsers(io);
-    socket.join(`user:${userId}`); // for friend requests / messages later
+    socket.join(`user:${userId}`); // personal room, used to send events to this user
 
-    // If this user is already in a game (reconnect / refresh),
-    // put the new socket back into the game room and resend the board.
+    // if user is already in a game (refresh / reconnect), send the board again
     const activeGameId = userGame.get(userId);
-    const activeGame = games.get(activeGameId);
-    if (activeGame) {
+    if (activeGameId) {
       socket.join(activeGameId);
-      socket.emit("gameState", buildState(activeGame.chess));
+      socket.emit("gameState", buildState(games.get(activeGameId).chess));
     }
 
+    // ---------- PLAYING LIST ----------
     socket.on("getPlayingPlayers", () => {
       socket.emit("playingPlayerList", [...allPlayingPlayers]);
     });
 
-    // ---------- MATCHMAKING ----------
+    // ---------- SEND CHALLENGE ----------
+    socket.on("sendChallenge", ({ friendUserId }, callback) => {
+      const reply = typeof callback === "function" ? callback : () => {};
+
+      // do not allow two challenges to the same friend
+      const alreadyExists = [...challenges.values()].some(
+        (c) => c.to === friendUserId
+      );
+      if (alreadyExists) {
+        return reply({ message: "Challenge already exists" });
+      }
+
+      const challengeId = crypto.randomUUID();
+      challenges.set(challengeId, { from: userId, to: friendUserId });
+
+      io.to(`user:${friendUserId}`).emit("gotChallenge", {
+        challengeId,
+        from: userId,
+        username,
+        message: `You got a challenge from ${username}`,
+      });
+
+      reply({ message: "Challenge sent" });
+    });
+
+    // ---------- ACCEPT CHALLENGE ----------
+    socket.on("acceptChallenge", ({ challengeId }, callback) => {
+      const reply = typeof callback === "function" ? callback : () => {};
+
+      const challenge = challenges.get(challengeId);
+      if (!challenge) {
+        return reply({ success: false, message: "Challenge expired" });
+      }
+
+      // only the friend who got the challenge can accept it
+      if (challenge.to !== userId) {
+        return reply({ success: false, message: "This challenge is not for you" });
+      }
+
+      // challenge is used now, so remove it
+      challenges.delete(challengeId);
+
+      // challenger must be online
+      const challengerSocket = io.sockets.sockets.get(
+        onlineUsers.get(challenge.from)
+      );
+      if (!challengerSocket) {
+        return reply({ success: false, message: "Challenger is offline" });
+      }
+
+      // nobody should already be in a game
+      if (userGame.has(challenge.from) || userGame.has(userId)) {
+        return reply({ success: false, message: "Someone is already in a game" });
+      }
+
+      // challenger = white, accepter = black
+      const white = { userId: challenge.from, username: challengerSocket.data.username };
+      const black = { userId, username };
+      createGame(white, black);
+      broadcastPlaying(io);
+
+      // tell both players to open the game page
+      io.to(`user:${white.userId}`).emit("challengeStarted");
+      io.to(`user:${black.userId}`).emit("challengeStarted");
+
+      reply({ success: true });
+    });
+
+    // ---------- REJECT CHALLENGE ----------
+    socket.on("rejectChallenge", ({ challengeId }) => {
+      challenges.delete(challengeId);
+    });
+
+    // ---------- FIND RANDOM MATCH ----------
     socket.on("findMatch", () => {
       console.log("finding match", username);
 
       allPlayingPlayers.add(userId);
       broadcastPlaying(io);
 
-      // already in a game (refresh / StrictMode double emit): resend the info
-      const existingId = userGame.get(userId);
-      if (existingId && games.has(existingId)) {
-        const game = games.get(existingId);
-        const isWhite = game.white.userId === userId;
-        const opponent = isWhite ? game.black : game.white;
-        socket.join(existingId);
-        socket.emit("matched", {
-          gameId: existingId,
-          color: isWhite ? "white" : "black",
-          opponentUsername: opponent.username,
-          opponentUserId: opponent.userId,
-        });
-        socket.emit("gameState", buildState(game.chess));
+      // 1. already in a game (refresh or challenge): just send the game again
+      const existingGameId = userGame.get(userId);
+      if (existingGameId) {
+        sendGameToSocket(socket, existingGameId);
         return;
       }
 
-      // drop a stale waiting player
-      if (pendingPlayer && !pendingPlayer.connected) pendingPlayer = null;
+      // 2. forget the waiting player if he is gone
+      if (waitingSocket && !waitingSocket.connected) waitingSocket = null;
 
-      // same player emitted twice
-      if (pendingPlayer && pendingPlayer.data.userId === userId) {
-        pendingPlayer = socket;
+      // 3. nobody is waiting, or the same player clicked twice: wait
+      if (!waitingSocket || waitingSocket.data.userId === userId) {
+        waitingSocket = socket;
         socket.emit("waitingForOpponent");
         return;
       }
 
-      // nobody waiting: wait
-      if (!pendingPlayer) {
-        pendingPlayer = socket;
-        socket.emit("waitingForOpponent");
-        return;
-      }
+      // 4. someone is waiting: start the game (first player = white)
+      const whiteSocket = waitingSocket;
+      waitingSocket = null;
 
-      // someone is waiting: create the game
-      const opponentSocket = pendingPlayer;
-      pendingPlayer = null;
-
-      const gameId = crypto.randomUUID();
-      const chess = new Chess();
-      const white = {
-        userId: opponentSocket.data.userId,
-        username: opponentSocket.data.username,
-      };
+      const white = { userId: whiteSocket.data.userId, username: whiteSocket.data.username };
       const black = { userId, username };
+      const gameId = createGame(white, black);
 
-      games.set(gameId, { chess, white, black });
-      userGame.set(white.userId, gameId);
-      userGame.set(black.userId, gameId);
-
-      opponentSocket.join(gameId);
-      socket.join(gameId);
-
-      opponentSocket.emit("matched", {
-        gameId,
-        color: "white",
-        opponentUsername: black.username,
-        opponentUserId: black.userId,
-      });
-      socket.emit("matched", {
-        gameId,
-        color: "black",
-        opponentUsername: white.username,
-        opponentUserId: white.userId,
-      });
-
-      io.to(gameId).emit("gameState", buildState(chess));
+      sendGameToSocket(whiteSocket, gameId);
+      sendGameToSocket(socket, gameId);
     });
 
-    // ---------- MOVES ----------
+    // ---------- MOVE ----------
     socket.on("gameMove", ({ from, to }, callback) => {
       const reply = typeof callback === "function" ? callback : () => {};
 
       const gameId = userGame.get(userId);
       const game = games.get(gameId);
-      if (!game) return reply({ valid: false, reason: "No active game" });
+      if (!game) {
+        return reply({ valid: false, reason: "No active game" });
+      }
 
+      // check turn
       const { chess } = game;
       const myColor = game.white.userId === userId ? "w" : "b";
       if (chess.turn() !== myColor) {
         return reply({ valid: false, reason: "Not your turn" });
       }
 
+      // try the move
       let move;
       try {
         move = chess.move({ from, to, promotion: "q" });
@@ -161,12 +243,9 @@ module.exports = (io) => {
 
       io.to(gameId).emit("gameState", state);
 
+      // game finished: clean up
       if (state.isGameOver) {
-        allPlayingPlayers.delete(game.white.userId);
-        allPlayingPlayers.delete(game.black.userId);
-        userGame.delete(game.white.userId);
-        userGame.delete(game.black.userId);
-        games.delete(gameId);
+        removeGame(gameId);
         broadcastPlaying(io);
       }
     });
@@ -175,27 +254,24 @@ module.exports = (io) => {
     socket.on("disconnect", (reason) => {
       console.log("Socket disconnected:", socket.id, username, reason);
 
-      const wasCurrent = onlineUsers.get(userId) === socket.id;
-      if (wasCurrent) {
+      // is this the latest socket of the user?
+      const isLatestSocket = onlineUsers.get(userId) === socket.id;
+      if (isLatestSocket) {
         onlineUsers.delete(userId);
         broadcastOnlineUsers(io);
       }
 
-      if (pendingPlayer && pendingPlayer.id === socket.id) pendingPlayer = null;
+      if (waitingSocket && waitingSocket.id === socket.id) waitingSocket = null;
 
-      // THE FIX: this is an old socket and the player is already connected
-      // on a newer one (reconnect / refresh). Don't touch their game.
-      if (!wasCurrent && onlineUsers.has(userId)) return;
+      // old socket, user is already connected with a new one (refresh).
+      // so do not touch his game
+      if (!isLatestSocket && onlineUsers.has(userId)) return;
 
+      // user really left: end his game
       const gameId = userGame.get(userId);
-      const game = games.get(gameId);
-      if (game) {
+      if (gameId) {
         io.to(gameId).emit("opponentLeft");
-        allPlayingPlayers.delete(game.white.userId);
-        allPlayingPlayers.delete(game.black.userId);
-        userGame.delete(game.white.userId);
-        userGame.delete(game.black.userId);
-        games.delete(gameId);
+        removeGame(gameId);
       }
       allPlayingPlayers.delete(userId);
       broadcastPlaying(io);
